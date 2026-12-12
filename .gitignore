@@ -1,0 +1,23 @@
+# Runtime data (segment files, indexes, offsets)
+data/
+
+# Binaries
+/streamforge
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries and output
+*.test
+*.out
+coverage.*
+*.prof
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
