@@ -6,11 +6,12 @@ import (
 )
 
 func TestPaddedName(t *testing.T) {
-	tests := []struct {
+	type testCase struct {
 		name  string
 		input uint64
 		want  string
-	}{
+	}
+	tests := []testCase{
 		{
 			name:  "zero",
 			input: 0,
@@ -33,14 +34,18 @@ func TestPaddedName(t *testing.T) {
 		},
 	}
 
+	test := func(t *testing.T, tt testCase) {
+		got := PaddedName(tt.input)
+
+		if got != tt.want {
+			t.Errorf("PaddedName(%d) = %q, want %q",
+				tt.input, got, tt.want)
+		}
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := PaddedName(tt.input)
-
-			if got != tt.want {
-				t.Errorf("PaddedName(%d) = %q, want %q",
-					tt.input, got, tt.want)
-			}
+			test(t, tt)
 		})
 	}
 }
