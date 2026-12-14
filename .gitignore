@@ -23,4 +23,4 @@ coverage.*
 Thumbs.db
 
 # ScratchPad
-/ScratchPad
+#/scratch
