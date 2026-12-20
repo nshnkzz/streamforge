@@ -317,3 +317,43 @@ func TestPayloadWriteError(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+type headerFailWriter struct {
+	n     int
+	err   error
+	calls int
+}
+
+func (w *headerFailWriter) Write(p []byte) (int, error) {
+	w.calls++
+	return w.n, w.err
+}
+
+func TestHeaderWriteFailure(t *testing.T) {
+	errWrite := errors.New("header write failed")
+
+	cases := []struct {
+		name    string
+		n       int
+		err     error
+		wantErr error
+	}{
+		{"write_error", 0, errWrite, errWrite},
+		{"short_write", 2, nil, io.ErrShortWrite},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &headerFailWriter{n: tc.n, err: tc.err}
+
+			err := WriteRecord(w, []byte("hello"))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v, got %v", tc.wantErr, err)
+			}
+
+			if w.calls != 1 {
+				t.Errorf("expected payload not to be written, got %d Write calls", w.calls)
+			}
+		})
+	}
+}
