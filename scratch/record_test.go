@@ -265,17 +265,55 @@ func TestRecordMaxSize(t *testing.T) {
 }
 
 // for shortwriter
-type shortWriter struct{}
+type shortWriter struct {
+	calls int
+}
 
-func (w shortWriter) Write(p []byte) (int, error) {
+func (w *shortWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		return len(p), nil
+	}
 	return len(p) / 2, nil
 }
 func TestShortWrite(t *testing.T) {
-	writer := shortWriter{}
+	writer := &shortWriter{}
 	payload := []byte("half writer")
 	err := WriteRecord(writer, payload)
 
-	if !errors.Is(io.ErrShortWrite, err) {
+	if !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("Error: expected io.ErrShortWrite got %v", err)
+	}
+
+	if writer.calls != 2 {
+		t.Fatalf("expected 2 Write calls, got %d", writer.calls)
+	}
+}
+
+type payloadErrorWriter struct {
+	calls int
+}
+
+func (w *payloadErrorWriter) Write(p []byte) (int, error) {
+	w.calls++
+
+	if w.calls == 1 {
+		return len(p), nil
+	}
+
+	return 0, errors.New("payload write failed")
+}
+
+func TestPayloadWriteError(t *testing.T) {
+	writer := &payloadErrorWriter{}
+
+	err := WriteRecord(writer, []byte("hello"))
+
+	if err == nil {
+		t.Fatal("expected payload write error")
+	}
+
+	if err.Error() != "payload write failed" {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

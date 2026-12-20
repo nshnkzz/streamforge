@@ -22,23 +22,22 @@ func WriteRecord(w io.Writer, payload []byte) error {
 	binary.BigEndian.PutUint32(header[:], uint32(payloadLen))
 
 	// Write header
-	n, er := w.Write(header[:])
-	if er != nil {
-		return fmt.Errorf("write record length: %w", er)
+	n, err := w.Write(header[:])
+	if err != nil {
+		return fmt.Errorf("write record length: %w", err)
 	}
 
 	if n != len(header) {
 		return io.ErrShortWrite
 	}
 
-	n, err := w.Write(payload)
+	n, err = w.Write(payload)
 
 	if err != nil {
 		return err
 	}
 
 	if n != payloadLen {
-		// return err for inc write
 		return io.ErrShortWrite
 	}
 
@@ -46,7 +45,6 @@ func WriteRecord(w io.Writer, payload []byte) error {
 }
 
 func ReadRecord(r io.Reader) ([]byte, error) {
-
 	var length uint32
 
 	if err := binary.Read(r, binary.BigEndian, &length); err != nil {
