@@ -263,3 +263,19 @@ func TestRecordMaxSize(t *testing.T) {
 		t.Errorf("expected io.EOF, got %v", err)
 	}
 }
+
+// for shortwriter
+type shortWriter struct{}
+
+func (w shortWriter) Write(p []byte) (int, error) {
+	return len(p) / 2, nil
+}
+func TestShortWrite(t *testing.T) {
+	writer := shortWriter{}
+	payload := []byte("half writer")
+	err := WriteRecord(writer, payload)
+
+	if !errors.Is(io.ErrShortWrite, err) {
+		t.Fatalf("Error: expected io.ErrShortWrite got %v", err)
+	}
+}

@@ -18,9 +18,17 @@ func WriteRecord(w io.Writer, payload []byte) error {
 
 	payloadLen := len(payload)
 
-	// Write length as a 4-byte big-endian integer
-	if err := binary.Write(w, binary.BigEndian, uint32(payloadLen)); err != nil {
-		return fmt.Errorf("write record length: %w", err)
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(payloadLen))
+
+	// Write header
+	n, er := w.Write(header[:])
+	if er != nil {
+		return fmt.Errorf("write record length: %w", er)
+	}
+
+	if n != len(header) {
+		return io.ErrShortWrite
 	}
 
 	n, err := w.Write(payload)
