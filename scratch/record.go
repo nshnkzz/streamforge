@@ -11,7 +11,30 @@ const MaxRecordSize = 1024 * 1024 // 1 MiB
 
 var ErrRecordTooLarge = errors.New("record too large")
 
-func WriteRecord(w io.Writer, payload []byte) error {
+func WriteRecordSingleWrite(w io.Writer, payload []byte) error {
+	if len(payload) > MaxRecordSize {
+		return ErrRecordTooLarge
+	}
+	record := make([]byte, 4+len(payload))
+
+	binary.BigEndian.PutUint32(record[:4], uint32(len(payload)))
+
+	copy(record[4:], payload)
+
+	n, err := w.Write(record)
+
+	if err != nil {
+		return fmt.Errorf("write record: %w", err)
+	}
+
+	if n != len(record) {
+		return io.ErrShortWrite
+	}
+
+	return nil
+}
+
+func WriteRecordSeparateWrite(w io.Writer, payload []byte) error {
 	if uint64(len(payload)) > MaxRecordSize {
 		return ErrRecordTooLarge
 	}
@@ -42,6 +65,17 @@ func WriteRecord(w io.Writer, payload []byte) error {
 	}
 
 	return nil
+}
+
+func WriteRecord(w io.Writer, payload []byte) error {
+	return WriteRecordSeparateWrite(w, payload)
+}
+
+func WriteRecordWithMode(w io.Writer, payload []byte, singleWrite bool) error {
+	if singleWrite {
+		return WriteRecordSingleWrite(w, payload)
+	}
+	return WriteRecord(w, payload)
 }
 
 func ReadRecord(r io.Reader) ([]byte, error) {

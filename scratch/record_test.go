@@ -239,7 +239,6 @@ func TestRecordMaxSize(t *testing.T) {
 		t.Fatalf("unexpected write error: %v", err)
 	}
 
-	//Verify the encoded size is MaxRecordSize + 4
 	wantSize := MaxRecordSize + 4
 
 	if buf.Len() != wantSize {
@@ -264,20 +263,19 @@ func TestRecordMaxSize(t *testing.T) {
 	}
 }
 
-// for shortwriter
-type shortWriter struct {
+type shortPayloadWriter struct {
 	calls int
 }
 
-func (w *shortWriter) Write(p []byte) (int, error) {
+func (w *shortPayloadWriter) Write(p []byte) (int, error) {
 	w.calls++
 	if w.calls == 1 {
 		return len(p), nil
 	}
 	return len(p) / 2, nil
 }
-func TestShortWrite(t *testing.T) {
-	writer := &shortWriter{}
+func TestPayloadShortWrite(t *testing.T) {
+	writer := &shortPayloadWriter{}
 	payload := []byte("half writer")
 	err := WriteRecord(writer, payload)
 
@@ -318,13 +316,13 @@ func TestPayloadWriteError(t *testing.T) {
 	}
 }
 
-type headerFailWriter struct {
+type failWriter struct {
 	n     int
 	err   error
 	calls int
 }
 
-func (w *headerFailWriter) Write(p []byte) (int, error) {
+func (w *failWriter) Write(p []byte) (int, error) {
 	w.calls++
 	return w.n, w.err
 }
@@ -344,7 +342,7 @@ func TestHeaderWriteFailure(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			w := &headerFailWriter{n: tc.n, err: tc.err}
+			w := &failWriter{n: tc.n, err: tc.err}
 
 			err := WriteRecord(w, []byte("hello"))
 			if !errors.Is(err, tc.wantErr) {
@@ -355,5 +353,98 @@ func TestHeaderWriteFailure(t *testing.T) {
 				t.Errorf("expected payload not to be written, got %d Write calls", w.calls)
 			}
 		})
+	}
+}
+
+type countingWriter struct {
+	buf   bytes.Buffer
+	calls int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.calls++
+	return w.buf.Write(p)
+}
+
+func TestWriteRecordSingleWriteFailure(t *testing.T) {
+	errWrite := errors.New("write failed")
+
+	cases := []struct {
+		name      string
+		size      int
+		n         int
+		err       error
+		wantErr   error
+		wantCalls int
+	}{
+		{"too_large", MaxRecordSize + 1, 0, nil, ErrRecordTooLarge, 0},
+		{"write_error", 5, 0, errWrite, errWrite, 1},
+		{"short_write", 5, 6, nil, io.ErrShortWrite, 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &failWriter{n: tc.n, err: tc.err}
+
+			err := WriteRecordSingleWrite(w, make([]byte, tc.size))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v, got %v", tc.wantErr, err)
+			}
+
+			if w.calls != tc.wantCalls {
+				t.Errorf("expected %d Write calls, got %d", tc.wantCalls, w.calls)
+			}
+		})
+	}
+}
+func TestWriteRecordWithMode(t *testing.T) {
+	modes := []struct {
+		name      string
+		single    bool
+		wantCalls int
+	}{
+		{"single_write", true, 1},
+		{"separate_write", false, 2},
+	}
+
+	payloads := []struct {
+		name    string
+		payload []byte
+		header  []byte
+	}{
+		{"empty", []byte{}, []byte{0x00, 0x00, 0x00, 0x00}},
+		{"small", []byte("CAT"), []byte{0x00, 0x00, 0x00, 0x03}},
+		{"max_size", bytes.Repeat([]byte("A"), MaxRecordSize), []byte{0x00, 0x10, 0x00, 0x00}},
+	}
+
+	for _, mode := range modes {
+		for _, tc := range payloads {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				w := &countingWriter{}
+
+				if err := WriteRecordWithMode(w, tc.payload, mode.single); err != nil {
+					t.Fatalf("unexpected write error: %v", err)
+				}
+
+				if w.calls != mode.wantCalls {
+					t.Errorf("expected %d Write calls, got %d", mode.wantCalls, w.calls)
+				}
+
+				want := append(bytes.Clone(tc.header), tc.payload...)
+				if !bytes.Equal(w.buf.Bytes(), want) {
+					t.Errorf("encoded record mismatch: got %d bytes, want %d bytes",
+						w.buf.Len(), len(want))
+				}
+
+				got, err := ReadRecord(&w.buf)
+				if err != nil {
+					t.Fatalf("unexpected read error: %v", err)
+				}
+
+				if !bytes.Equal(got, tc.payload) {
+					t.Errorf("decoded payload does not match original payload")
+				}
+			})
+		}
 	}
 }
