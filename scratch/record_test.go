@@ -318,8 +318,8 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-// Each record must reach the writer in exactly one Write call, so that
-// concurrent appends to the same file can't interleave inside a record.
+// Each record must reach the writer in exactly one Write call, so that a
+// process killed between calls can't leave a header without its payload.
 func TestWriteRecordSingleWriteCall(t *testing.T) {
 	cases := []struct {
 		name    string

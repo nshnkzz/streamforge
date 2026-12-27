@@ -7,15 +7,20 @@ A record is a 4-byte length header followed by the payload. We compared two ways
 - **Single:** copy the header and payload into one new buffer, then call `Write` once.
 - **Separate:** call `Write` for the header, then again for the payload.
 
-**Conclusion:** Single is 1.8x faster at 100 B and 3% faster at 4 KB because it makes one system call instead of two, while separate is 2.2x faster at 1 MB because single allocates, zeroes and copies a new 1 MB buffer for every record and so starts a garbage collection every few records.
+**Conclusion:** Single is 1.8x faster at 100 B because it makes one system call instead of two, the two are level at 4 KB, and separate is 2.2x faster at 1 MB because single allocates, zeroes and copies a new 1 MB buffer for every record and so starts a garbage collection every few records.
 
 **Decision:** `WriteRecord` now uses a single write, and the separate version and `WriteRecordWithMode` were removed. The reasons:
 
-- **Typical records are small:** we expect most records to be well under 4 KB, where single is as fast or faster. 1 MB is the maximum record size, not the usual one.
-- **Records can't interleave:** with one `write` per record on a file opened with `O_APPEND`, two goroutines appending to the same file can't mix their bytes inside a record on Linux. With two calls, one goroutine's header can land between another's header and payload, which corrupts the log for every reader after that point.
+- **No header without its payload:** with two calls, a process killed between them leaves a length header in the file with no payload after it. One call closes that gap. It doesn't make a record atomic: a kill during a large write, or a power loss before the data reaches the disk, can still cut a record short. `ReadRecord` reports a record cut short at the end of the file as `io.ErrUnexpectedEOF`.
+- **Faster for small records:** single is 1.8x faster at 100 B. At 4 KB the two are level: the 3% difference is well within the ±19% spread of the separate runs.
 - **The large-record cost can be reduced later:** most of the extra 1 MB cost comes from allocating a new buffer, which a reusable buffer would remove (see below).
 
-The separate version is in commit `f7c1c02` if the comparison needs to be run again.
+**Not a reason: concurrent writers.** One `write` per record does stop two goroutines' successful writes from mixing inside a record, but that doesn't help this log:
+
+- **Writes are already ordered:** each partition has one writer. It has to assign offsets, track the file position and update the index in the same order as the writes, so it needs a lock or a goroutine that owns the file. With either one, two calls can't interleave.
+- **`O_APPEND` doesn't promise a full write:** if the disk accepts only part of a record, Go's `File.Write` loops and makes another system call, so even single can end up with more than one call per record.
+
+The code that produced these results, with both versions and the append-only benchmark, is commit [`cf956c6`](https://github.com/nshnkzz/streamforge/commit/cf956c6504b54fa7e6460b60a5fc5db0b0e48b25) on branch [`bench/single-vs-separate-append`](https://github.com/nshnkzz/streamforge/tree/bench/single-vs-separate-append). `main` keeps only the single version.
 
 ### Method
 
@@ -171,7 +176,7 @@ The `write` call is 37 µs slower in single. A likely reason is that single pass
 - **What stays:** the `copy` into the buffer and the kernel's copy into the page cache.
 - **At 100 B:** little change, about 1.05 µs against 1.09 µs today. A 112-byte allocation is cheap and starts a GC only every few tens of thousands of records. Single would stay about 1.8x faster than separate.
 - **At 1 MB:** removing the GC start (57 µs) and zeroing (24 µs) leaves about 300 µs per record, or about 265 µs if the slower `write` disappears too. Separate takes 207 µs in the same run, so it would still be faster by roughly 1.3–1.45x, because the 50 µs `copy` remains.
-- **With two goroutines:** a single shared buffer breaks. While goroutine A is still writing its record, goroutine B can overwrite the buffer, so A writes B's bytes or a mix of both, such as one record's header with another's payload. A reader then misreads where every following record begins. The race detector reports this as a data race. Either a mutex has to cover filling the buffer and the `write` call, or each call has to take its own buffer from a `sync.Pool`, which keeps the "one record, one `write`" guarantee without making writers wait for each other.
+- **With two goroutines:** a single shared buffer breaks. While goroutine A is still writing its record, goroutine B can overwrite the buffer, so A writes B's bytes or a mix of both, such as one record's header with another's payload. A reader then misreads where every following record begins. The race detector reports this as a data race. In the log this doesn't arise, because the partition's single writer already holds a lock or owns the file, so the buffer can belong to that writer. Code that calls `WriteRecord` from several goroutines without such a lock would need a buffer per call instead, for example from a `sync.Pool`.
 
 ### Environment
 
@@ -186,7 +191,7 @@ The `write` call is 37 µs slower in single. A likely reason is that single pass
 
 ### Reproduce
 
-Set `TMPDIR` to a directory on a real disk, because `/tmp` may be held in memory (tmpfs). Go won't create the directory, so make it first. With only the single version left, this measures `WriteRecord` alone:
+Set `TMPDIR` to a directory on a real disk, because `/tmp` may be held in memory (tmpfs). Go won't create the directory, so make it first. On `main` this measures `WriteRecord` alone. To rerun the comparison, check out `bench/single-vs-separate-append` and use `benchstat -col .name bench.txt` instead.
 
 ```sh
 go install golang.org/x/perf/cmd/benchstat@latest
