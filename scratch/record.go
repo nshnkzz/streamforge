@@ -11,7 +11,9 @@ const MaxRecordSize = 1024 * 1024 // 1 MiB
 
 var ErrRecordTooLarge = errors.New("record too large")
 
-func WriteRecordSingleWrite(w io.Writer, payload []byte) error {
+// WriteRecord writes the 4-byte big-endian length header and the payload in a
+// single Write call. See docs/design.md for why one call is used instead of two.
+func WriteRecord(w io.Writer, payload []byte) error {
 	if len(payload) > MaxRecordSize {
 		return ErrRecordTooLarge
 	}
@@ -32,50 +34,6 @@ func WriteRecordSingleWrite(w io.Writer, payload []byte) error {
 	}
 
 	return nil
-}
-
-func WriteRecordSeparateWrite(w io.Writer, payload []byte) error {
-	if uint64(len(payload)) > MaxRecordSize {
-		return ErrRecordTooLarge
-	}
-
-	payloadLen := len(payload)
-
-	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(payloadLen))
-
-	// Write header
-	n, err := w.Write(header[:])
-	if err != nil {
-		return fmt.Errorf("write record length: %w", err)
-	}
-
-	if n != len(header) {
-		return io.ErrShortWrite
-	}
-
-	n, err = w.Write(payload)
-
-	if err != nil {
-		return err
-	}
-
-	if n != payloadLen {
-		return io.ErrShortWrite
-	}
-
-	return nil
-}
-
-func WriteRecord(w io.Writer, payload []byte) error {
-	return WriteRecordSeparateWrite(w, payload)
-}
-
-func WriteRecordWithMode(w io.Writer, payload []byte, singleWrite bool) error {
-	if singleWrite {
-		return WriteRecordSingleWrite(w, payload)
-	}
-	return WriteRecord(w, payload)
 }
 
 func ReadRecord(r io.Reader) ([]byte, error) {

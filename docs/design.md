@@ -2,14 +2,28 @@
 
 ## Record writes: one `Write` call or two
 
-A record is a 4-byte length header followed by the payload. It can be written in two ways:
+A record is a 4-byte length header followed by the payload. We compared two ways to write it:
 
-- **Single** (`WriteRecordSingleWrite`): copy the header and payload into one buffer, then call `Write` once.
-- **Separate** (`WriteRecordSeparateWrite`): call `Write` for the header, then again for the payload.
+- **Single:** copy the header and payload into one new buffer, then call `Write` once.
+- **Separate:** call `Write` for the header, then again for the payload.
 
-**Conclusion:** A single write is 1.9x faster for 100 B records because it saves a system call, the two are within 2% at 4 KB, and separate writes are 2.5x faster at 1 MB because allocating, zeroing and copying the payload costs far more than the extra call.
+**Conclusion:** Single is 1.8x faster at 100 B and 3% faster at 4 KB because it makes one system call instead of two, while separate is 2.2x faster at 1 MB because single allocates, zeroes and copies a new 1 MB buffer for every record and so starts a garbage collection every few records.
 
-**Profile (1 MB, `-cpuprofile`):** Separate spends 94% of its CPU time in the `write` system call, while single uses 451 µs of CPU per record against 125 µs, adding the `copy` (`runtime.memmove`, 62 µs), the zeroing of each new buffer (`runtime.memclrNoHeapPointers`, 28 µs), about 90 µs of garbage collection, and a `write` call 45 µs slower.
+**Decision:** `WriteRecord` now uses a single write, and the separate version and `WriteRecordWithMode` were removed. The reasons:
+
+- **Typical records are small:** we expect most records to be well under 4 KB, where single is as fast or faster. 1 MB is the maximum record size, not the usual one.
+- **Records can't interleave:** with one `write` per record on a file opened with `O_APPEND`, two goroutines appending to the same file can't mix their bytes inside a record on Linux. With two calls, one goroutine's header can land between another's header and payload, which corrupts the log for every reader after that point.
+- **The large-record cost can be reduced later:** most of the extra 1 MB cost comes from allocating a new buffer, which a reusable buffer would remove (see below).
+
+The separate version is in commit `f7c1c02` if the comparison needs to be run again.
+
+### Method
+
+The benchmark appends records to a real file in `b.TempDir()`, opened with `O_APPEND`, because the log only appends. A `bytes.Buffer` would hide the difference, since it makes no system calls. To stop long runs from filling the disk, the file is emptied (`Truncate(0)`) whenever it reaches 256 MiB, with the benchmark timer stopped, so every timed write is still an append.
+
+An earlier version of the benchmark went back to the start of the file instead. At 100 B a run wrote only about 100 MB, so it never wrapped, but at 1 MB it wrote several gigabytes into the same 256 MiB, so over 90% of those writes overwrote existing pages instead of appending. The rows measured different workloads, and those results have been replaced. Appending is slower at every size, because the kernel has to give the file new pages, but the ranking didn't change.
+
+Nothing calls `fsync`, so these numbers measure writes to the OS page cache, not to the physical disk.
 
 ### Results
 
@@ -19,26 +33,26 @@ A record is a 4-byte length header followed by the payload. It can be written in
 goos: linux
 goarch: amd64
 pkg: github.com/nshnkzz/streamforge/scratch
-cpu: AMD Ryzen 9 8940HX with Radeon Graphics        
-          │ WriteRecordSingle │         WriteRecordSeparate         │
-          │      sec/op       │   sec/op     vs base                │
-*/100B-32         1.065µ ± 1%   1.985µ ± 1%  +86.43% (p=0.000 n=10)
-*/4KB-32          2.694µ ± 5%   2.748µ ± 8%   +2.00% (p=0.008 n=10)
-*/1MB-32          321.8µ ± 7%   130.8µ ± 6%  -59.34% (p=0.000 n=10)
-geomean           9.736µ        8.936µ        -8.22%
+cpu: AMD Ryzen 9 8940HX with Radeon Graphics
+          │ WriteRecordSingle │         WriteRecordSeparate          │
+          │      sec/op       │    sec/op     vs base                │
+*/100B-32         1.094µ ± 1%   1.980µ ±  1%  +80.99% (p=0.000 n=10)
+*/4KB-32          4.104µ ± 2%   4.230µ ± 19%   +3.07% (p=0.035 n=10)
+*/1MB-32          464.6µ ± 9%   210.0µ ±  4%  -54.81% (p=0.000 n=10)
+geomean           12.78µ        12.07µ         -5.54%
 
-          │ WriteRecordSingle │          WriteRecordSeparate          │
-          │        B/s        │     B/s       vs base                 │
-*/100B-32        93.15Mi ± 1%   49.99Mi ± 1%   -46.34% (p=0.000 n=10)
-*/4KB-32         1.417Gi ± 5%   1.390Gi ± 7%    -1.96% (p=0.009 n=10)
-*/1MB-32         3.035Gi ± 6%   7.467Gi ± 6%  +146.03% (p=0.000 n=10)
-geomean          749.0Mi        816.2Mi         +8.98%
+          │ WriteRecordSingle │          WriteRecordSeparate           │
+          │        B/s        │      B/s       vs base                 │
+*/100B-32        90.66Mi ± 1%   50.10Mi ±  1%   -44.74% (p=0.000 n=10)
+*/4KB-32         952.8Mi ± 2%   924.4Mi ± 16%    -2.98% (p=0.035 n=10)
+*/1MB-32         2.103Gi ± 8%   4.651Gi ±  4%  +121.17% (p=0.000 n=10)
+geomean          570.8Mi        604.2Mi          +5.84%
 
           │ WriteRecordSingle │         WriteRecordSeparate         │
           │       B/op        │    B/op     vs base                 │
 */100B-32        112.000 ± 0%   4.000 ± 0%   -96.43% (p=0.000 n=10)
 */4KB-32        4864.000 ± 0%   4.000 ± 0%   -99.92% (p=0.000 n=10)
-*/1MB-32     1056780.000 ± 0%   4.000 ± 0%  -100.00% (p=0.000 n=10)
+*/1MB-32     1056777.500 ± 0%   4.000 ± 0%  -100.00% (p=0.000 n=10)
 geomean          8.124Ki        4.000        -99.95%
 
           │ WriteRecordSingle │         WriteRecordSeparate         │
@@ -58,71 +72,106 @@ goos: linux
 goarch: amd64
 pkg: github.com/nshnkzz/streamforge/scratch
 cpu: AMD Ryzen 9 8940HX with Radeon Graphics
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1074 ns/op	  96.80 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1051 ns/op	  98.97 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1072 ns/op	  96.99 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1056 ns/op	  98.52 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1075 ns/op	  96.78 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1051 ns/op	  98.98 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1074 ns/op	  96.85 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1049 ns/op	  99.15 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1062 ns/op	  97.91 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/100B-32 	 1000000	      1067 ns/op	  97.45 MB/s	     112 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  394878	      2866 ns/op	1430.64 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  418597	      2723 ns/op	1505.54 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  411861	      2829 ns/op	1449.18 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  424474	      2673 ns/op	1533.89 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  428431	      2692 ns/op	1522.95 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  422293	      2684 ns/op	1527.33 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  415500	      2696 ns/op	1520.88 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  440187	      2617 ns/op	1566.57 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  437971	      2617 ns/op	1566.67 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/4KB-32  	  431258	      2704 ns/op	1516.39 MB/s	    4864 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3646	    325938 ns/op	3217.11 MB/s	 1056779 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3681	    318607 ns/op	3291.14 MB/s	 1056779 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3898	    306397 ns/op	3422.29 MB/s	 1056780 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3715	    318096 ns/op	3296.42 MB/s	 1056779 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3158	    343550 ns/op	3052.19 MB/s	 1056781 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3861	    307726 ns/op	3407.51 MB/s	 1056781 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3849	    309103 ns/op	3392.33 MB/s	 1056780 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3495	    342943 ns/op	3057.60 MB/s	 1056782 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3668	    325015 ns/op	3226.25 MB/s	 1056780 B/op	       1 allocs/op
-BenchmarkWriteRecordSingle/1MB-32  	    3612	    328838 ns/op	3188.75 MB/s	 1056781 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  596527	      1998 ns/op	  52.06 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  602695	      1985 ns/op	  52.41 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  608912	      1997 ns/op	  52.09 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  607540	      1978 ns/op	  52.57 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  598680	      1991 ns/op	  52.24 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  602582	      1962 ns/op	  53.02 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  617929	      1964 ns/op	  52.95 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  608666	      1977 ns/op	  52.61 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  605136	      1984 ns/op	  52.42 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/100B-32         	  604605	      1996 ns/op	  52.11 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  387372	      2960 ns/op	1385.04 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  381410	      2970 ns/op	1380.48 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  416008	      2761 ns/op	1484.85 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  419810	      2730 ns/op	1501.82 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  421330	      2735 ns/op	1499.20 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  387674	      2904 ns/op	1411.97 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  422610	      2716 ns/op	1509.82 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  421297	      2727 ns/op	1503.35 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  423480	      2716 ns/op	1509.35 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/4KB-32          	  416200	      2771 ns/op	1479.54 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    7444	    142654 ns/op	7350.50 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    8479	    133316 ns/op	7865.35 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    9050	    127791 ns/op	8205.43 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    9510	    124731 ns/op	8406.71 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    8732	    133278 ns/op	7867.60 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    9264	    128390 ns/op	8167.15 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    9237	    126375 ns/op	8297.36 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    8282	    138417 ns/op	7575.50 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    8460	    134344 ns/op	7805.19 MB/s	       4 B/op	       1 allocs/op
-BenchmarkWriteRecordSeparate/1MB-32          	    9435	    124861 ns/op	8398.00 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1110 ns/op	  93.73 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1102 ns/op	  94.38 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1074 ns/op	  96.81 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1094 ns/op	  95.10 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1094 ns/op	  95.03 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1098 ns/op	  94.69 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1094 ns/op	  95.03 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1094 ns/op	  95.11 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1093 ns/op	  95.15 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/100B-32 	 1000000	      1093 ns/op	  95.17 MB/s	     112 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  254301	      4833 ns/op	 848.34 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  289682	      4074 ns/op	1006.50 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  292611	      4160 ns/op	 985.56 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  279028	      4049 ns/op	1012.57 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  286086	      4024 ns/op	1018.98 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  299740	      4134 ns/op	 991.72 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  291123	      4044 ns/op	1013.78 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  281187	      4144 ns/op	 989.42 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  287173	      4170 ns/op	 983.19 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/4KB-32  	  298672	      3999 ns/op	1025.24 MB/s	    4864 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2643	    479059 ns/op	2188.83 MB/s	 1056779 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2454	    489063 ns/op	2144.06 MB/s	 1056776 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2516	    442033 ns/op	2372.18 MB/s	 1056776 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2539	    475683 ns/op	2204.37 MB/s	 1056776 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2403	    439094 ns/op	2388.06 MB/s	 1056779 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2349	    440159 ns/op	2382.28 MB/s	 1056775 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2350	    453608 ns/op	2311.65 MB/s	 1056778 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2990	    438724 ns/op	2390.07 MB/s	 1056779 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2181	    552108 ns/op	1899.23 MB/s	 1056777 B/op	       1 allocs/op
+BenchmarkWriteRecordSingle/1MB-32  	    2010	    507442 ns/op	2066.40 MB/s	 1056779 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  587798	      2001 ns/op	  51.96 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  604279	      1982 ns/op	  52.47 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  608088	      1993 ns/op	  52.19 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  610028	      1978 ns/op	  52.58 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  608658	      1976 ns/op	  52.63 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  608331	      1960 ns/op	  53.06 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  596784	      1982 ns/op	  52.48 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  602377	      1993 ns/op	  52.18 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  607879	      1974 ns/op	  52.70 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/100B-32         	  596905	      1972 ns/op	  52.74 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  284910	      4900 ns/op	 836.76 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  265192	      5141 ns/op	 797.53 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  243310	      5033 ns/op	 814.56 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  252163	      4607 ns/op	 889.88 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  282992	      4125 ns/op	 994.06 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  290649	      4092 ns/op	1001.99 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  289140	      4233 ns/op	 968.60 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  276127	      4150 ns/op	 988.06 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  284629	      4071 ns/op	1007.05 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/4KB-32          	  287493	      4227 ns/op	 969.99 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5524	    218206 ns/op	4805.47 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5934	    215086 ns/op	4875.16 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5932	    200379 ns/op	5232.97 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5902	    203957 ns/op	5141.18 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    6002	    209239 ns/op	5011.41 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5870	    211620 ns/op	4955.00 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    6142	    201675 ns/op	5199.37 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5920	    212820 ns/op	4927.06 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    6103	    210692 ns/op	4976.84 MB/s	       4 B/op	       1 allocs/op
+BenchmarkWriteRecordSeparate/1MB-32          	    5888	    207771 ns/op	5046.80 MB/s	       4 B/op	       1 allocs/op
 PASS
-ok  	github.com/nshnkzz/streamforge/scratch	70.031s
+ok  	github.com/nshnkzz/streamforge/scratch	78.560s
 ```
 
 </details>
+
+### Where the time goes at 1 MB
+
+CPU profiles from one 5-second run of each version at 1 MB (`-benchtime 5s -cpuprofile`). In that run single took 385 µs per record and separate 207 µs. Every profile sample is sorted into exactly one row below, so the rows add up to the totals. Samples taken while the file was being emptied are left out, because the profiler keeps sampling while the benchmark timer is stopped.
+
+| µs of CPU per record | Single | Separate | Difference |
+|---|---:|---:|---:|
+| **Benchmark goroutine** | | | |
+| `write` system call | 240.4 | 203.2 | +37.2 |
+| `copy` into the new buffer (`runtime.memmove`) | 50.3 | – | +50.3 |
+| Zeroing the new buffer (`runtime.memclrNoHeapPointers`) | 23.8 | – | +23.8 |
+| Starting a GC: the allocation crosses the GC threshold and wakes other threads (`gcStart` → `futex`) | 56.7 | – | +56.7 |
+| Other | 1.3 | 2.1 | −0.8 |
+| *Subtotal* | *372.6* | *205.3* | *+167.3* |
+| **Other threads** | | | |
+| GC mark workers (`gcBgMarkWorker`) | 82.5 | – | +82.5 |
+| GC sweeping | 7.1 | – | +7.1 |
+| Scheduler: threads woken for the GC looking for work (`findRunnable`, `futex`) | 52.2 | 2.1 | +50.1 |
+| Other | 1.9 | 0.4 | +1.5 |
+| *Subtotal* | *143.7* | *2.5* | *+141.2* |
+| **Total CPU** | **516.3** | **207.8** | **+308.5** |
+
+**CPU time is higher than elapsed time.** Single uses 516 µs of CPU per record but takes only 385 µs, because the profile adds up CPU time on all threads. The GC mark workers and the threads woken to help run on other cores at the same time as the benchmark goroutine. The goroutine's own 373 µs is what matches the elapsed time. Separate barely triggers the GC, so its CPU and elapsed times are almost equal.
+
+The `write` call is 37 µs slower in single. A likely reason is that single passes a newly allocated buffer each time, which isn't in the CPU cache yet, while separate keeps passing the same `payload`. The profiler can't see inside the kernel, so this hasn't been confirmed.
+
+### Reusing the buffer (not measured)
+
+`WriteRecord` could keep one buffer and reuse it instead of allocating a new one for every record. These are predictions, not measurements.
+
+- **What disappears:** the zeroing, which happens only when the buffer is first created; all the GC work, because no garbage is created (the GC start, the mark workers, sweeping and the woken threads); and probably the 37 µs of slower `write`, if the cache explanation is right, because the same buffer stays in the CPU cache.
+- **What stays:** the `copy` into the buffer and the kernel's copy into the page cache.
+- **At 100 B:** little change, about 1.05 µs against 1.09 µs today. A 112-byte allocation is cheap and starts a GC only every few tens of thousands of records. Single would stay about 1.8x faster than separate.
+- **At 1 MB:** removing the GC start (57 µs) and zeroing (24 µs) leaves about 300 µs per record, or about 265 µs if the slower `write` disappears too. Separate takes 207 µs in the same run, so it would still be faster by roughly 1.3–1.45x, because the 50 µs `copy` remains.
+- **With two goroutines:** a single shared buffer breaks. While goroutine A is still writing its record, goroutine B can overwrite the buffer, so A writes B's bytes or a mix of both, such as one record's header with another's payload. A reader then misreads where every following record begins. The race detector reports this as a data race. Either a mutex has to cover filling the buffer and the `write` call, or each call has to take its own buffer from a `sync.Pool`, which keeps the "one record, one `write`" guarantee without making writers wait for each other.
 
 ### Environment
 
@@ -135,15 +184,20 @@ ok  	github.com/nshnkzz/streamforge/scratch	70.031s
 | Filesystem | ext4 on the WSL2 virtual disk |
 | benchstat | golang.org/x/perf v0.0.0-20261209194708-331cfee220ce |
 
-The benchmark doesn't call `fsync`, so it measures writes to the OS page cache, not to the physical disk. Each benchmark goes back to the start of its file after 256 MiB, so long runs can't fill the disk.
-
 ### Reproduce
 
-Set `TMPDIR` to a directory on a real disk, because `/tmp` may be held in memory (tmpfs). Go won't create the directory, so make it first:
+Set `TMPDIR` to a directory on a real disk, because `/tmp` may be held in memory (tmpfs). Go won't create the directory, so make it first. With only the single version left, this measures `WriteRecord` alone:
 
 ```sh
 go install golang.org/x/perf/cmd/benchstat@latest
 mkdir -p ~/.cache/sf-bench
 TMPDIR=~/.cache/sf-bench go test -run '^$' -bench WriteRecord -count 10 ./scratch > bench.txt
-benchstat -col .name bench.txt
+benchstat bench.txt
+```
+
+To profile one size:
+
+```sh
+TMPDIR=~/.cache/sf-bench go test -run '^$' -bench 'WriteRecord/1MB' -benchtime 5s -cpuprofile cpu.prof ./scratch
+go tool pprof -top scratch.test cpu.prof
 ```
