@@ -1,4 +1,4 @@
-package scratch
+package storage
 
 import (
 	"bytes"
@@ -27,7 +27,7 @@ func BenchmarkWriteRecord(b *testing.B) {
 	for _, bs := range benchSizes {
 		b.Run(bs.name, func(b *testing.B) {
 			payload := bytes.Repeat([]byte("A"), bs.size)
-			recordSize := 4 + bs.size
+			recordSize := RecordOverhead + bs.size
 
 			path := filepath.Join(b.TempDir(), "bench.log")
 			file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -40,6 +40,7 @@ func BenchmarkWriteRecord(b *testing.B) {
 			b.SetBytes(int64(recordSize))
 
 			written := 0
+			rec := Record{Timestamp: 1_700_000_000_000, Payload: payload}
 			for b.Loop() {
 				if written+recordSize > maxBenchFileSize {
 					b.StopTimer()
@@ -50,10 +51,11 @@ func BenchmarkWriteRecord(b *testing.B) {
 					b.StartTimer()
 				}
 
-				if err := WriteRecord(file, payload); err != nil {
+				if err := WriteRecord(file, rec); err != nil {
 					b.Fatal(err)
 				}
 				written += recordSize
+				rec.Offset++
 			}
 		})
 	}
